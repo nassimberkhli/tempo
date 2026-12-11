@@ -18,6 +18,17 @@ const isAdminEmail = (email) => ADMIN_EMAILS.has(String(email).toLowerCase())
 // Vercel refuse les requêtes de plus de 4,5 Mo : on s'arrête à 4 Mo.
 const MAX_FILE = 4 * 1024 * 1024
 
+// Diagnostic : indique si la base répond (sans rien révéler de secret).
+export const healthHandler = async (_req, res) => {
+  const configured = Boolean(process.env.DATABASE_URL || process.env.POSTGRES_URL)
+  try {
+    await query('SELECT 1')
+    res.json({ ok: true, database: configured })
+  } catch (e) {
+    res.status(500).json({ ok: false, database: configured, error: String(e.code || e.message).slice(0, 120) })
+  }
+}
+
 // ---------- Utilitaires ----------
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const isDate = (s) => typeof s === 'string' && DATE_RE.test(s) && !Number.isNaN(Date.parse(s))
@@ -95,6 +106,7 @@ const app = express()
 app.disable('x-powered-by')
 app.use(express.json({ limit: '100kb' }))
 app.use(cookieParser())
+app.get("/api/health", healthHandler)
 
 app.get('/api/config', (_req, res) => res.json({ inviteRequired: Boolean(INVITE_CODE) }))
 
@@ -400,12 +412,17 @@ app.get(
   auth,
   adminOnly,
   ah(async (_req, res) => {
-    const [{ rows: users }, { rows: counts }, { rows: sales }, { rows: files }] = await Promise.all([
+    const [{ rows: users0 }, { rows: counts0 }, { rows: sales0 }, { rows: files }] = await Promise.all([
       query('SELECT id, email, store_name, created_at FROM users ORDER BY id'),
       query('SELECT user_id, phase, parcels FROM daily_counts'),
       query(`SELECT ${SALES_FOR_SUMMARY} FROM sales`),
       query('SELECT user_id, count(*)::int AS n FROM attachments GROUP BY user_id'),
     ])
+    let users = users0, counts = counts0, sales = sales0
+    const adminIds = new Set(users.filter((u) => isAdminEmail(u.email)).map((u) => u.id))
+    users = users.filter((u) => !adminIds.has(u.id))
+    counts = counts.filter((c) => !adminIds.has(c.user_id))
+    sales = sales.filter((x) => !adminIds.has(x.user_id))
     const filesBy = new Map(files.map((f) => [f.user_id, f.n]))
     res.json({
       total: computeSummary(counts, sales),

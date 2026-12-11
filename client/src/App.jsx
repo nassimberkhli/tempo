@@ -143,7 +143,7 @@ function useList(loader) {
 /* ---------- Achats (prix + promotion) ---------- */
 function Sales() {
   const [sales, reload, loadError] = useList(api.sales)
-  const empty = { date: today(), phase: 'test', product: '', qty: 1, unitPrice: '', promoPrice: '', promoLabel: '', offerShown: false }
+  const empty = { date: today(), phase: 'test', product: '', qty: 1, unitPrice: '', promoPct: '' }
   const [f, setF] = useState(empty)
   const [error, setError] = useState('')
   const set = (k) => (e) => setF({ ...f, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value })
@@ -152,15 +152,18 @@ function Sales() {
     e.preventDefault()
     setError('')
     try {
+      const unitPrice = Number(String(f.unitPrice).replace(',', '.'))
+      const pct = f.promoPct === '' ? null : Number(String(f.promoPct).replace(',', '.'))
+      if (pct !== null && !(pct > 0 && pct <= 100)) throw new Error('Promo : entrez un pourcentage entre 1 et 100')
       await api.addSale({
         date: f.date,
         phase: f.phase,
         product: f.product,
         qty: Number(f.qty),
-        unitPrice: Number(String(f.unitPrice).replace(',', '.')),
-        promoPrice: f.promoPrice === '' ? null : Number(String(f.promoPrice).replace(',', '.')),
-        promoLabel: f.promoLabel,
-        offerShown: f.offerShown || f.promoPrice !== '',
+        unitPrice,
+        promoPrice: pct === null ? null : Math.round(unitPrice * (1 - pct / 100) * 100) / 100,
+        promoLabel: pct === null ? '' : `-${pct} %`,
+        offerShown: pct !== null,
       })
       setF({ ...empty, date: f.date, phase: f.phase })
       reload()
@@ -200,16 +203,8 @@ function Sales() {
           <input inputMode="decimal" value={f.unitPrice} onChange={set('unitPrice')} required placeholder="1,90" />
         </label>
         <label>
-          Prix promo (€) — vide si aucune
-          <input inputMode="decimal" value={f.promoPrice} onChange={set('promoPrice')} placeholder="1,50" />
-        </label>
-        <label>
-          Nom de la promo
-          <input value={f.promoLabel} onChange={set('promoLabel')} placeholder="Offre du jour" />
-        </label>
-        <label className="check wide">
-          <input type="checkbox" checked={f.offerShown} onChange={set('offerShown')} />
-          Le client a montré l'offre sur son téléphone
+          Promo (%)
+          <input inputMode="decimal" value={f.promoPct} onChange={set('promoPct')} placeholder="20" />
         </label>
         {error && <p className="error wide">{error}</p>}
         <button className="wide">Enregistrer</button>
@@ -280,14 +275,6 @@ function Counts() {
           Date
           <input type="date" value={f.date} onChange={(e) => setF({ ...f, date: e.target.value })} required />
         </label>
-        <label>
-          Période
-          <select value={f.phase} onChange={(e) => setF({ ...f, phase: e.target.value })}>
-            {Object.entries(PHASES).map(([k, v]) => (
-              <option key={k} value={k}>{v}</option>
-            ))}
-          </select>
-        </label>
         <label className="wide">
           Nombre de colis retirés
           <input type="number" min="0" step="1" value={f.parcels} onChange={(e) => setF({ ...f, parcels: e.target.value })} required />
@@ -323,29 +310,24 @@ function Counts() {
 /* ---------- Pièces jointes (export de caisse, feuilles, photos) ---------- */
 function Files() {
   const [files, reload, loadError] = useList(api.attachments)
-  const [label, setLabel] = useState('')
-  const [periodStart, setStart] = useState('')
-  const [periodEnd, setEnd] = useState('')
-  const [file, setFile] = useState(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
-  async function submit(e) {
-    e.preventDefault()
-    if (!file) return setError('Choisissez un fichier')
+  async function pick(e) {
+    const file = e.target.files[0]
+    e.target.value = ''
+    if (!file) return
     if (file.size > 4 * 1024 * 1024)
       return setError('Fichier trop gros (4 Mo maximum). Réduisez la qualité de la photo ou exportez en CSV.')
     setBusy(true)
     setError('')
     try {
       const form = new FormData()
-      form.append('label', label)
-      form.append('periodStart', periodStart)
-      form.append('periodEnd', periodEnd)
+      form.append('label', file.name)
+      form.append('periodStart', '')
+      form.append('periodEnd', '')
       form.append('file', file)
       await api.upload(form)
-      setLabel(''); setStart(''); setEnd(''); setFile(null)
-      e.target.reset()
       reload()
     } catch (err) {
       setError(err.message)
@@ -356,31 +338,13 @@ function Files() {
 
   return (
     <>
-      <form onSubmit={submit} className="card grid">
-        <h2>Joindre un fichier</h2>
-        <p className="muted wide">
-          Export des ventes de la caisse (Excel, CSV ou PDF), photo du ticket Z, feuille de comptage signée. 4 Mo max.
-          Ne modifiez pas le fichier d'origine.
-        </p>
-        <label className="wide">
-          Description
-          <input value={label} onChange={(e) => setLabel(e.target.value)} required placeholder="Export caisse, semaine du 15 au 21" />
+      <div className="card">
+        <label className="button">
+          {busy ? 'Envoi…' : 'Ajouter une pièce jointe'}
+          <input type="file" hidden disabled={busy} accept=".csv,.xlsx,.xls,.pdf,.png,.jpg,.jpeg,.txt" onChange={pick} />
         </label>
-        <label>
-          Période : début
-          <input type="date" value={periodStart} onChange={(e) => setStart(e.target.value)} />
-        </label>
-        <label>
-          Période : fin
-          <input type="date" value={periodEnd} onChange={(e) => setEnd(e.target.value)} />
-        </label>
-        <label className="wide">
-          Fichier
-          <input type="file" accept=".csv,.xlsx,.xls,.pdf,.png,.jpg,.jpeg,.txt" onChange={(e) => setFile(e.target.files[0] || null)} required />
-        </label>
-        {error && <p className="error wide">{error}</p>}
-        <button className="wide" disabled={busy}>{busy ? 'Envoi…' : 'Envoyer'}</button>
-      </form>
+        {error && <p className="error">{error}</p>}
+      </div>
 
       {loadError && <p className="error">{loadError}</p>}
       <div className="card">
