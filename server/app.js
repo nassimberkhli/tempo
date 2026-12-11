@@ -7,6 +7,14 @@ import { query } from './db.js'
 
 const PROD = process.env.NODE_ENV === 'production'
 const INVITE_CODE = process.env.INVITE_CODE || ''
+// Emails des administrateurs (séparés par des virgules). Ils voient les données de tous les magasins.
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean),
+)
+const isAdminEmail = (email) => ADMIN_EMAILS.has(String(email).toLowerCase())
 // Vercel refuse les requêtes de plus de 4,5 Mo : on s'arrête à 4 Mo.
 const MAX_FILE = 4 * 1024 * 1024
 
@@ -55,6 +63,11 @@ async function startSession(res, userId) {
   })
 }
 
+function adminOnly(req, res, next) {
+  if (!req.user?.isAdmin) return res.status(403).json({ error: 'Réservé aux administrateurs' })
+  next()
+}
+
 async function auth(req, res, next) {
   try {
     const token = req.cookies.sid
@@ -65,7 +78,12 @@ async function auth(req, res, next) {
       [token],
     )
     if (!rows[0]) return res.status(401).json({ error: 'Session expirée' })
-    req.user = { id: rows[0].id, email: rows[0].email, storeName: rows[0].store_name }
+    req.user = {
+      id: rows[0].id,
+      email: rows[0].email,
+      storeName: rows[0].store_name,
+      isAdmin: isAdminEmail(rows[0].email),
+    }
     next()
   } catch (e) {
     next(e)
@@ -102,7 +120,7 @@ app.post(
         [mail, name, salt, hash],
       )
       await startSession(res, rows[0].id)
-      res.json({ email: mail, storeName: name })
+      res.json({ email: mail, storeName: name, isAdmin: isAdminEmail(mail) })
     } catch (e) {
       if (e.code === '23505') return bad(res, 'Cet email a déjà un compte')
       throw e
@@ -134,7 +152,7 @@ app.post(
     }
     await query('DELETE FROM sessions WHERE expires_at < now()')
     await startSession(res, u.id)
-    res.json({ email: u.email, storeName: u.store_name })
+    res.json({ email: u.email, storeName: u.store_name, isAdmin: isAdminEmail(u.email) })
   }),
 )
 
@@ -338,51 +356,170 @@ app.delete(
 const round = (n) => Math.round(n * 100) / 100
 const effective = (s) => (s.promo_price ?? s.unit_price) * s.qty
 
+function computeSummary(counts, sales) {
+  const out = {}
+  for (const phase of ['base', 'test']) {
+    const c = counts.filter((x) => x.phase === phase)
+    const s = sales.filter((x) => x.phase === phase)
+    const parcels = c.reduce((a, x) => a + x.parcels, 0)
+    const revenue = s.reduce((a, x) => a + effective(x), 0)
+    out[phase] = {
+      days: c.length,
+      parcels,
+      purchases: s.length,
+      revenue: round(revenue),
+      promoPurchases: s.filter((x) => x.promo_price !== null).length,
+      offerShown: s.filter((x) => x.offer_shown).length,
+      discountGiven: round(
+        s.reduce((a, x) => a + (x.promo_price !== null ? (x.unit_price - x.promo_price) * x.qty : 0), 0),
+      ),
+      purchasesPer100Parcels: parcels ? round((s.length / parcels) * 100) : null,
+      revenuePerParcel: parcels ? round(revenue / parcels) : null,
+    }
+  }
+  return out
+}
+
+const SALES_FOR_SUMMARY = 'user_id, phase, qty, unit_price, promo_price, offer_shown'
+
 app.get(
   '/api/summary',
   auth,
   ah(async (req, res) => {
     const [{ rows: counts }, { rows: sales }] = await Promise.all([
       query('SELECT phase, parcels FROM daily_counts WHERE user_id = $1', [req.user.id]),
+      query(`SELECT ${SALES_FOR_SUMMARY} FROM sales WHERE user_id = $1`, [req.user.id]),
+    ])
+    res.json(computeSummary(counts, sales))
+  }),
+)
+
+// ---------- Espace admin (lecture seule, tous les magasins) ----------
+app.get(
+  '/api/admin/overview',
+  auth,
+  adminOnly,
+  ah(async (_req, res) => {
+    const [{ rows: users }, { rows: counts }, { rows: sales }, { rows: files }] = await Promise.all([
+      query('SELECT id, email, store_name, created_at FROM users ORDER BY id'),
+      query('SELECT user_id, phase, parcels FROM daily_counts'),
+      query(`SELECT ${SALES_FOR_SUMMARY} FROM sales`),
+      query('SELECT user_id, count(*)::int AS n FROM attachments GROUP BY user_id'),
+    ])
+    const filesBy = new Map(files.map((f) => [f.user_id, f.n]))
+    res.json({
+      total: computeSummary(counts, sales),
+      stores: users.map((u) => ({
+        id: u.id,
+        email: u.email,
+        storeName: u.store_name,
+        createdAt: u.created_at,
+        isAdmin: isAdminEmail(u.email),
+        attachments: filesBy.get(u.id) || 0,
+        summary: computeSummary(
+          counts.filter((c) => c.user_id === u.id),
+          sales.filter((x) => x.user_id === u.id),
+        ),
+      })),
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/stores/:id',
+  auth,
+  adminOnly,
+  ah(async (req, res) => {
+    const id = idParam(req)
+    const { rows: u } = id
+      ? await query('SELECT id, email, store_name, created_at FROM users WHERE id = $1', [id])
+      : { rows: [] }
+    if (!u[0]) return res.status(404).json({ error: 'Magasin introuvable' })
+    const [{ rows: counts }, { rows: sales }, { rows: attachments }] = await Promise.all([
+      query('SELECT id, date, phase, parcels FROM daily_counts WHERE user_id = $1 ORDER BY date DESC', [id]),
       query(
-        'SELECT phase, qty, unit_price, promo_price, offer_shown FROM sales WHERE user_id = $1',
-        [req.user.id],
+        `SELECT id, date, phase, product, qty, unit_price AS "unitPrice", promo_price AS "promoPrice",
+                promo_label AS "promoLabel", offer_shown AS "offerShown"
+         FROM sales WHERE user_id = $1 ORDER BY date DESC, id DESC`,
+        [id],
+      ),
+      query(
+        `SELECT id, label, period_start AS "periodStart", period_end AS "periodEnd",
+                original_name AS name, size, sha256, created_at AS "createdAt"
+         FROM attachments WHERE user_id = $1 ORDER BY id DESC`,
+        [id],
       ),
     ])
-    const out = {}
-    for (const phase of ['base', 'test']) {
-      const c = counts.filter((x) => x.phase === phase)
-      const s = sales.filter((x) => x.phase === phase)
-      const parcels = c.reduce((a, x) => a + x.parcels, 0)
-      const revenue = s.reduce((a, x) => a + effective(x), 0)
-      out[phase] = {
-        days: c.length,
-        parcels,
-        purchases: s.length,
-        revenue: round(revenue),
-        promoPurchases: s.filter((x) => x.promo_price !== null).length,
-        offerShown: s.filter((x) => x.offer_shown).length,
-        discountGiven: round(
-          s.reduce((a, x) => a + (x.promo_price !== null ? (x.unit_price - x.promo_price) * x.qty : 0), 0),
-        ),
-        purchasesPer100Parcels: parcels ? round((s.length / parcels) * 100) : null,
-        revenuePerParcel: parcels ? round(revenue / parcels) : null,
-      }
-    }
-    res.json(out)
+    const summary = computeSummary(
+      counts,
+      sales.map((x) => ({
+        phase: x.phase,
+        qty: x.qty,
+        unit_price: x.unitPrice,
+        promo_price: x.promoPrice,
+        offer_shown: x.offerShown,
+      })),
+    )
+    res.json({
+      store: { id: u[0].id, email: u[0].email, storeName: u[0].store_name, createdAt: u[0].created_at },
+      summary,
+      counts,
+      sales,
+      attachments,
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/attachments/:id/download',
+  auth,
+  adminOnly,
+  ah(async (req, res) => {
+    const id = idParam(req)
+    const { rows } = id
+      ? await query('SELECT original_name, content FROM attachments WHERE id = $1', [id])
+      : { rows: [] }
+    if (!rows[0]) return res.status(404).json({ error: 'Introuvable' })
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Content-Type', 'application/octet-stream')
+    res.attachment(rows[0].original_name)
+    res.send(rows[0].content)
   }),
 )
 
 // --- Export CSV de tous les achats ---
+const esc = (v) => {
+  let s = v === null || v === undefined ? '' : String(v)
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s // évite l'injection de formules dans Excel
+  return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
+app.get(
+  '/api/admin/export.csv',
+  auth,
+  adminOnly,
+  ah(async (_req, res) => {
+    const { rows } = await query(
+      `SELECT u.store_name, u.email, s.date, s.phase, s.product, s.qty, s.unit_price, s.promo_price,
+              s.promo_label, s.offer_shown
+       FROM sales s JOIN users u ON u.id = s.user_id ORDER BY s.date, s.id`,
+    )
+    const head = 'magasin,email,date,phase,produit,quantite,prix,prix_promo,promo,offre_montree'
+    const lines = rows.map((r) =>
+      [r.store_name, r.email, r.date, r.phase, r.product, r.qty, r.unit_price, r.promo_price, r.promo_label, r.offer_shown ? 1 : 0]
+        .map(esc)
+        .join(','),
+    )
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+    res.setHeader('Content-Disposition', 'attachment; filename="tous-les-achats.csv"')
+    res.send('\ufeff' + [head, ...lines].join('\n'))
+  }),
+)
+
 app.get(
   '/api/export.csv',
   auth,
   ah(async (req, res) => {
-    const esc = (v) => {
-      let s = v === null || v === undefined ? '' : String(v)
-      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s // évite l'injection de formules dans Excel
-      return /[",\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
-    }
     const { rows } = await query(
       `SELECT date, phase, product, qty, unit_price, promo_price, promo_label, offer_shown
        FROM sales WHERE user_id = $1 ORDER BY date, id`,

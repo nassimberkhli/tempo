@@ -31,4 +31,6 @@ export const api = {
   upload: (form) => request('POST', '/api/attachments', form),
   deleteAttachment: (id) => request('DELETE', `/api/attachments/${id}`),
   summary: () => request('GET', '/api/summary'),
+  adminOverview: () => request('GET', '/api/admin/overview'),
+  adminStore: (id) => request('GET', `/api/admin/stores/${id}`),
 }

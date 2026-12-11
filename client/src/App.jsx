@@ -94,6 +94,7 @@ const TABS = [
 
 function Shell({ user, onLogout }) {
   const [tab, setTab] = useState('summary')
+  const tabs = user.isAdmin ? [...TABS, ['admin', 'Admin']] : TABS
   return (
     <div className="shell">
       <header>
@@ -103,7 +104,7 @@ function Shell({ user, onLogout }) {
         </button>
       </header>
       <nav>
-        {TABS.map(([id, label]) => (
+        {tabs.map(([id, label]) => (
           <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>
             {label}
           </button>
@@ -114,6 +115,7 @@ function Shell({ user, onLogout }) {
         {tab === 'sales' && <Sales />}
         {tab === 'counts' && <Counts />}
         {tab === 'files' && <Files />}
+        {tab === 'admin' && user.isAdmin && <Admin />}
       </main>
     </div>
   )
@@ -415,15 +417,7 @@ function Files() {
 }
 
 /* ---------- Synthèse base vs test ---------- */
-function Summary() {
-  const [s, setS] = useState(null)
-  const [error, setError] = useState('')
-  useEffect(() => {
-    api.summary().then(setS).catch((e) => setError(e.message))
-  }, [])
-  if (error) return <p className="error">{error}</p>
-  if (!s) return <p className="muted">Chargement…</p>
-
+function SummaryTable({ s }) {
   const rows = [
     ['Jours renseignés', (p) => p.days],
     ['Colis retirés', (p) => p.parcels],
@@ -437,10 +431,8 @@ function Summary() {
   ]
   const a = s.base.purchasesPer100Parcels
   const b = s.test.purchasesPer100Parcels
-
   return (
-    <div className="card">
-      <h2>Avant le test / pendant le test</h2>
+    <>
       <table>
         <thead><tr><th /><th>Base</th><th>Test</th></tr></thead>
         <tbody>
@@ -455,10 +447,163 @@ function Summary() {
           {b - a >= 0 ? '+' : ''}{(b - a).toFixed(1)} points).
         </p>
       )}
+    </>
+  )
+}
+
+function Summary() {
+  const [s, setS] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    api.summary().then(setS).catch((e) => setError(e.message))
+  }, [])
+  if (error) return <p className="error">{error}</p>
+  if (!s) return <p className="muted">Chargement…</p>
+
+  return (
+    <div className="card">
+      <h2>Avant le test / pendant le test</h2>
+      <SummaryTable s={s} />
       <p className="muted small">
         Pour que la comparaison compte, renseignez au moins une semaine « base » avant de lancer l'offre, et notez les
         événements qui peuvent fausser les ventes (fête, autre promo, météo).
       </p>
     </div>
+  )
+}
+
+/* ---------- Admin : tous les magasins, en lecture seule ---------- */
+function Admin() {
+  const [data, setData] = useState(null)
+  const [storeId, setStoreId] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    api.adminOverview().then(setData).catch((e) => setError(e.message))
+  }, [])
+  if (error) return <p className="error">{error}</p>
+  if (!data) return <p className="muted">Chargement…</p>
+  if (storeId) return <AdminStore id={storeId} onBack={() => setStoreId(null)} />
+
+  const pct = (p) => (p.purchasesPer100Parcels === null ? '—' : p.purchasesPer100Parcels)
+  return (
+    <>
+      <div className="card">
+        <h2>Tous les magasins réunis</h2>
+        <SummaryTable s={data.total} />
+        <p><a href="/api/admin/export.csv">Télécharger tous les achats en CSV</a></p>
+      </div>
+      <div className="card">
+        <h2>Magasins ({data.stores.length})</h2>
+        {data.stores.length === 0 ? (
+          <p className="muted">Aucun compte.</p>
+        ) : (
+          <div className="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Magasin</th><th>Inscrit le</th><th>Colis (test)</th>
+                  <th>Achats/100 colis<br />base → test</th><th>Fichiers</th><th />
+                </tr>
+              </thead>
+              <tbody>
+                {data.stores.map((st) => (
+                  <tr key={st.id}>
+                    <td>
+                      <strong>{st.storeName}</strong>
+                      {st.isAdmin && <span className="muted small"> (admin)</span>}
+                      <div className="muted small">{st.email}</div>
+                    </td>
+                    <td>{String(st.createdAt).slice(0, 10)}</td>
+                    <td>{st.summary.test.parcels}</td>
+                    <td>{pct(st.summary.base)} → {pct(st.summary.test)}</td>
+                    <td>{st.attachments}</td>
+                    <td><button className="link" onClick={() => setStoreId(st.id)}>Voir</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  )
+}
+
+function AdminStore({ id, onBack }) {
+  const [d, setD] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    api.adminStore(id).then(setD).catch((e) => setError(e.message))
+  }, [id])
+  if (error) return <p className="error">{error}</p>
+  if (!d) return <p className="muted">Chargement…</p>
+
+  return (
+    <>
+      <button className="link" onClick={onBack}>← Tous les magasins</button>
+      <div className="card">
+        <h2>{d.store.storeName}</h2>
+        <p className="muted small">{d.store.email} · inscrit le {String(d.store.createdAt).slice(0, 10)}</p>
+        <SummaryTable s={d.summary} />
+      </div>
+
+      <div className="card">
+        <h2>Achats ({d.sales.length})</h2>
+        {d.sales.length === 0 ? <p className="muted">Aucun.</p> : (
+          <div className="scroll">
+            <table>
+              <thead><tr><th>Date</th><th>Période</th><th>Produit</th><th>Qté</th><th>Prix</th><th>Promo</th></tr></thead>
+              <tbody>
+                {d.sales.map((x) => (
+                  <tr key={x.id}>
+                    <td>{x.date}</td>
+                    <td>{x.phase === 'base' ? 'Base' : 'Test'}</td>
+                    <td>{x.product}</td>
+                    <td>{x.qty}</td>
+                    <td>{eur(x.unitPrice)}</td>
+                    <td>{x.promoPrice !== null ? `${eur(x.promoPrice)}${x.promoLabel ? ` · ${x.promoLabel}` : ''}` : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Colis par jour ({d.counts.length})</h2>
+        {d.counts.length === 0 ? <p className="muted">Aucun.</p> : (
+          <table>
+            <thead><tr><th>Date</th><th>Période</th><th>Colis</th></tr></thead>
+            <tbody>
+              {d.counts.map((c) => (
+                <tr key={c.id}><td>{c.date}</td><td>{c.phase === 'base' ? 'Base' : 'Test'}</td><td>{c.parcels}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Pièces jointes ({d.attachments.length})</h2>
+        {d.attachments.length === 0 ? <p className="muted">Aucune.</p> : (
+          <ul className="files">
+            {d.attachments.map((a) => (
+              <li key={a.id}>
+                <div>
+                  <strong>{a.label}</strong>
+                  <div className="muted small">
+                    {a.name} · {(a.size / 1024).toFixed(0)} Ko · ajouté le {String(a.createdAt).slice(0, 10)}
+                    {a.periodStart && ` · ${a.periodStart} → ${a.periodEnd || '…'}`}
+                  </div>
+                  <div className="muted small mono">SHA-256 {a.sha256}</div>
+                </div>
+                <a href={`/api/admin/attachments/${a.id}/download`}>Télécharger</a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </>
   )
 }
